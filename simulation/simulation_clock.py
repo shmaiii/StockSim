@@ -36,7 +36,7 @@ import asyncio
 import json
 import os
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 import aio_pika
 from aio_pika import ExchangeType
@@ -82,6 +82,9 @@ class SimulationClock:
         rabbitmq_host: str = 'localhost',
         expected_exchange_agent_count: int = 1,
         expected_responses: int = 0,
+        expected_shock_responses: int = 0,
+        barrier_timeout_seconds: float = 60.0,
+        inter_tick_delay_seconds: float = 0.0,
     ):
         """
         Initialize the SimulationClock with timing and coordination parameters.
@@ -103,11 +106,14 @@ class SimulationClock:
         self.rabbitmq_host: str = rabbitmq_host
         self.expected_exchange_agent_count: int = expected_exchange_agent_count
         self.expected_responses: int = expected_responses
+        self.expected_shock_responses: int = expected_shock_responses
+        self.barrier_timeout_seconds = float(barrier_timeout_seconds)
+        self.inter_tick_delay_seconds = float(inter_tick_delay_seconds)
         
 
         # Internal state management
-        self.barrier_response_queue: asyncio.Queue = asyncio.Queue()
-        self.trader_response_queue: asyncio.Queue[int] = asyncio.Queue()
+        self.barrier_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.trader_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._tick_count: int = 0
         self._should_stop: bool = False
 
@@ -195,11 +201,11 @@ class SimulationClock:
 
             if msg_type == MessageType.BARRIER_RESPONSE:
                 self.logger.debug(f"Received BARRIER_RESPONSE for tick {tick_id}")
-                await self.barrier_response_queue.put(tick_id)
+                await self.barrier_response_queue.put(dict(payload))
 
             elif msg_type == MessageType.DECISION_RESPONSE:
                 self.logger.debug(f"Received DECISION_RESPONSE for tick {tick_id}")
-                await self.trader_response_queue.put(tick_id)
+                await self.trader_response_queue.put(dict(payload))
 
             else:
                 self.logger.debug(f"Received unhandled message type: {msg_type_str}")
@@ -210,7 +216,10 @@ class SimulationClock:
     async def broadcast_time_tick(
         self,
         tick_id: int = None,
-        is_exchange: bool = False
+        is_exchange: bool = False,
+        *,
+        phase: str | None = None,
+        extra_payload: Optional[dict[str, Any]] = None,
     ) -> None:
         """
         Broadcast a TIME_TICK message to subscribed agents.
@@ -232,8 +241,11 @@ class SimulationClock:
         # Construct the time tick message
         message_payload = {
             "tick_id": tick_id,
-            "current_time": self.current_time.isoformat()
+            "current_time": self.current_time.isoformat(),
+            "phase": phase or ("exchange" if is_exchange else "trader"),
         }
+        if extra_payload:
+            message_payload.update(extra_payload)
 
 
         message = {
@@ -242,8 +254,8 @@ class SimulationClock:
         }
 
         try:
-            routing_key = 'exchange' if is_exchange else 'trader'
-            agent_type = "exchange" if is_exchange else "trading"
+            routing_key = phase or ('exchange' if is_exchange else 'trader')
+            agent_type = routing_key
 
             self.logger.info(f"Broadcasting TIME_TICK to {agent_type} agents at {self.current_time}")
 
@@ -270,15 +282,20 @@ class SimulationClock:
             expected_count (int): Number of responses expected
             agent_type (str): Type of agents for logging purposes
         """
-        received_count = 0
+        received_agents: set[str] = set()
 
-        while received_count < expected_count:
-            response_tick_id = await self.barrier_response_queue.get()
+        while len(received_agents) < expected_count:
+            response = await asyncio.wait_for(
+                self.barrier_response_queue.get(),
+                timeout=self.barrier_timeout_seconds,
+            )
+            response_tick_id = response.get("tick_id")
+            agent_id = str(response.get("agent_id") or f"legacy-{len(received_agents)}")
 
-            if response_tick_id == tick_id:
-                received_count += 1
+            if response_tick_id == tick_id and agent_id not in received_agents:
+                received_agents.add(agent_id)
                 self.logger.info(
-                    f"Barrier sync: {received_count}/{expected_count} {agent_type} "
+                    f"Barrier sync: {len(received_agents)}/{expected_count} {agent_type} "
                     f"agents responded for tick {tick_id}"
                 )
             else:
@@ -287,29 +304,60 @@ class SimulationClock:
                     f"while waiting for {tick_id}. Ignoring."
                 )
 
-    async def _wait_for_trader_responses(self, tick_id: int):
+    async def _wait_for_decision_responses(
+        self,
+        tick_id: int,
+        *,
+        expected_count: int,
+        phase: str,
+    ) -> list[dict[str, Any]]:
         """
         Wait for decision responses from trading agents.
 
         Args:
             tick_id (int): The tick ID we're waiting for responses to
         """
-        decisions_received = 0
+        received_agents: set[str] = set()
+        responses: list[dict[str, Any]] = []
 
-        while decisions_received < self.expected_responses:
-            response_tick_id = await self.trader_response_queue.get()
+        while len(received_agents) < expected_count:
+            response = await asyncio.wait_for(
+                self.trader_response_queue.get(),
+                timeout=self.barrier_timeout_seconds,
+            )
+            response_tick_id = response.get("tick_id")
+            response_phase = str(response.get("phase") or "trader")
+            agent_id = str(response.get("agent_id") or f"legacy-{len(received_agents)}")
+            if response_tick_id == tick_id and response.get("error"):
+                raise RuntimeError(
+                    f"{phase} agent {agent_id} failed on tick {tick_id}: "
+                    f"{response['error']}"
+                )
 
-            if response_tick_id == tick_id:
-                decisions_received += 1
+            if (
+                response_tick_id == tick_id
+                and response_phase == phase
+                and agent_id not in received_agents
+            ):
+                received_agents.add(agent_id)
+                responses.append(response)
                 self.logger.info(
-                    f"Trading decisions: {decisions_received}/{self.expected_responses} "
+                    f"{phase} responses: {len(received_agents)}/{expected_count} "
                     f"received for tick {tick_id}"
                 )
             else:
                 self.logger.warning(
                     f"Received unexpected tick ID {response_tick_id} "
-                    f"while waiting for trading decisions on {tick_id}. Ignoring."
+                    f"or phase {response_phase} while waiting for {phase} on {tick_id}. Ignoring."
                 )
+        return responses
+
+    async def _wait_for_trader_responses(self, tick_id: int) -> list[dict[str, Any]]:
+        return await self._wait_for_decision_responses(
+            tick_id,
+            expected_count=self.expected_responses,
+            phase="trader",
+        )
 
 
     async def run(self) -> None:
@@ -345,13 +393,26 @@ class SimulationClock:
                     tick_id, self.expected_exchange_agent_count, "exchange"
                 )
 
-                # Phase 2: Trading agents process the time tick
-                await self.broadcast_time_tick(tick_id, is_exchange=False)
+                # Phase 2: shock agents publish all events for this tick.
+                await self.broadcast_time_tick(tick_id, phase="shock")
+                shock_packets = await self._wait_for_decision_responses(
+                    tick_id,
+                    expected_count=self.expected_shock_responses,
+                    phase="shock",
+                )
 
-                # Phase 3: Wait for trading decisions
+                # Phase 3: AML traders receive the completed shock phase in-band.
+                await self.broadcast_time_tick(
+                    tick_id,
+                    phase="trader",
+                    extra_payload={"shock_packets": shock_packets},
+                )
+
+                # Phase 4: Wait for all AML/LLM trading agents.
                 await self._wait_for_trader_responses(tick_id)
 
-                await asyncio.sleep(5)
+                if self.inter_tick_delay_seconds > 0:
+                    await asyncio.sleep(self.inter_tick_delay_seconds)
 
 
                 # Advance simulation time
@@ -364,6 +425,7 @@ class SimulationClock:
 
         except Exception as e:
             self.logger.error(f"Simulation encountered error: {e}", exc_info=True)
+            raise
         finally:
             # Graceful shutdown sequence
             self.logger.info("Simulation completed. Initiating shutdown sequence...")

@@ -30,6 +30,7 @@ class Agent(ABC):
     SIMULATION_EXCHANGE_TYPE = ExchangeType.DIRECT
     TIME_EXCHANGE_NAME = 'time_exchange'
     TIME_EXCHANGE_TYPE = ExchangeType.TOPIC
+    TIME_ROUTING_GROUP: Optional[str] = None
 
     def __init__(
         self,
@@ -77,7 +78,10 @@ class Agent(ABC):
         # Agent lifecycle management
         self._stop_event = asyncio.Event()
         self._shutdown = False
-        self._loop = asyncio.get_event_loop()
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
 
         # Initialize logging
         self.logger = setup_logger(
@@ -142,11 +146,14 @@ class Agent(ABC):
                     exclusive=True
                 )
 
-                # Configure routing key based on agent type
-                if self.agent_id.startswith("candle") or self.agent_id.startswith("exchange"):
-                    time_routing_key = f"exchange.#"
-                else:
-                    time_routing_key = f"trader.#"
+                # AML agents may opt into a dedicated clock phase (for example,
+                # shock agents run before trading agents on every tick).
+                time_routing_key = self.TIME_ROUTING_GROUP
+                if time_routing_key is None:
+                    if self.agent_id.startswith("candle") or self.agent_id.startswith("exchange"):
+                        time_routing_key = "exchange.#"
+                    else:
+                        time_routing_key = "trader.#"
 
                 self.logger.info(f"Time routing key: {time_routing_key}")
                 self.logger.debug(f"Declared exclusive time queue 'time_queue.{self.agent_id}'.")

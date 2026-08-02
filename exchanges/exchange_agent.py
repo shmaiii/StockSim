@@ -14,6 +14,8 @@ Key Features:
 
 import asyncio
 import bisect
+import json
+import os
 import uuid
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional, Set, List, Tuple
@@ -148,6 +150,13 @@ class ExchangeAgent(Agent):
             self._load_fundamental_data()
 
         self.trades_output_file = trades_output_file
+        self.microstructure_output_dir = os.getenv("METRICS_OUTPUT_DIR", "metrics")
+        self._tick_submitted_buy_qty = 0
+        self._tick_submitted_sell_qty = 0
+        self._tick_cancelled_buy_qty = 0
+        self._tick_cancelled_sell_qty = 0
+        self._last_microstructure_trade_seq = 0
+        self._last_microstructure_midpoint: Optional[float] = None
 
         self.logger.info(f"ExchangeAgent {self.agent_id} initialized for instrument {self.instrument}.")
 
@@ -453,6 +462,10 @@ class ExchangeAgent(Agent):
 
         try:
             self.order_book.add_order(order)
+            if side == Side.BUY:
+                self._tick_submitted_buy_qty += quantity
+            else:
+                self._tick_submitted_sell_qty += quantity
             self.logger.info(f"ExchangeAgent {self.agent_id} added order: {order}")
 
             # Send order confirmation to the submitting agent
@@ -505,6 +518,7 @@ class ExchangeAgent(Agent):
                               f"with invalid 'order_id': {order_id}")
             return
 
+        order = self.order_book.orders_by_id.get(order_uuid)
         try:
             success = self.order_book.cancel_order(order_uuid)
         except Exception as e:
@@ -513,7 +527,11 @@ class ExchangeAgent(Agent):
                               f"cancelling order {order_id}: {e}")
             return
 
-        if success:
+        if success and order is not None:
+            if order.side == Side.BUY:
+                self._tick_cancelled_buy_qty += order.quantity
+            else:
+                self._tick_cancelled_sell_qty += order.quantity
             confirmation = {"order_id": order_id, "status": OrderStatus.CANCELED.value}
             await self.send_message(sender, MessageType.ORDER_CANCELLATION_CONFIRMATION, confirmation)
             self.logger.info(f"ExchangeAgent {self.agent_id} canceled order {order_id} for agent {sender}.")
@@ -899,6 +917,10 @@ class ExchangeAgent(Agent):
             try:
                 success = self.order_book.cancel_order(order.order_id)
                 if success:
+                    if order.side == Side.BUY:
+                        self._tick_cancelled_buy_qty += order.quantity
+                    else:
+                        self._tick_cancelled_sell_qty += order.quantity
                     self.logger.info(f"Canceled OCO sibling order {order.order_id} because {filled_order.order_id} was filled.")
                 else:
                     self.logger.warning(f"Failed to cancel OCO sibling order {order.order_id}")
@@ -926,6 +948,7 @@ class ExchangeAgent(Agent):
 
         # Update indicators with latest trade data
         await self._update_indicators_with_recent_trades()
+        self._export_microstructure_tick(tick_id)
 
         # Notify subscribed agents of price update using latest trade close price
         if self.order_book.trade_history:
@@ -949,10 +972,134 @@ class ExchangeAgent(Agent):
         # Signal completion to simulation clock
         await self.publish_time(
             msg_type=MessageType.BARRIER_RESPONSE,
-            payload={"tick_id": tick_id},
+            payload={
+                "tick_id": tick_id,
+                "agent_id": self.agent_id,
+                "phase": "exchange",
+            },
             routing_key="simulation_clock"
         )
         self.logger.info(f"Sent BARRIER_RESPONSE for tick {tick_id}.")
+
+    def _export_microstructure_tick(self, tick_id: int) -> None:
+        """Append a complete level-by-level order-book snapshot for one tick."""
+        bid_levels = self._book_levels(self.order_book.bids, reverse=True)
+        ask_levels = self._book_levels(self.order_book.asks, reverse=False)
+        best_bid = bid_levels[0]["price"] if bid_levels else None
+        best_ask = ask_levels[0]["price"] if ask_levels else None
+        midpoint = (
+            (best_bid + best_ask) / 2.0
+            if best_bid is not None and best_ask is not None
+            else best_bid if best_bid is not None else best_ask
+        )
+        spread = (
+            best_ask - best_bid
+            if best_bid is not None and best_ask is not None
+            else None
+        )
+        bid_depth = sum(level["quantity"] for level in bid_levels)
+        ask_depth = sum(level["quantity"] for level in ask_levels)
+        displayed_depth = bid_depth + ask_depth
+        imbalance = (
+            (bid_depth - ask_depth) / displayed_depth
+            if displayed_depth > 0 else 0.0
+        )
+
+        new_trades = [
+            trade for trade in self.order_book.trade_history
+            if int(trade.get("seq", -1)) >= self._last_microstructure_trade_seq
+        ]
+        executed_volume = sum(int(trade.get("quantity", 0)) for trade in new_trades)
+        submitted_volume = self._tick_submitted_buy_qty + self._tick_submitted_sell_qty
+        signed_order_flow = self._tick_submitted_buy_qty - self._tick_submitted_sell_qty
+        midpoint_return_bps = None
+        signed_price_impact_bps = None
+        if midpoint is not None and self._last_microstructure_midpoint not in {None, 0}:
+            midpoint_return_bps = (
+                (midpoint / self._last_microstructure_midpoint) - 1.0
+            ) * 10_000.0
+            if signed_order_flow != 0:
+                signed_price_impact_bps = (
+                    midpoint_return_bps * (1 if signed_order_flow > 0 else -1)
+                )
+
+        snapshot = {
+            "tick_id": tick_id,
+            "timestamp": self.current_time.isoformat() if self.current_time else None,
+            "exchange_agent_id": self.agent_id,
+            "instrument": self.instrument,
+            "best_bid": best_bid,
+            "best_bid_quantity": bid_levels[0]["quantity"] if bid_levels else 0,
+            "best_ask": best_ask,
+            "best_ask_quantity": ask_levels[0]["quantity"] if ask_levels else 0,
+            "midpoint": midpoint,
+            "spread": spread,
+            "relative_spread_bps": (
+                spread / midpoint * 10_000.0
+                if spread is not None and midpoint not in {None, 0} else None
+            ),
+            "bid_depth": bid_depth,
+            "ask_depth": ask_depth,
+            "top5_bid_depth": sum(level["quantity"] for level in bid_levels[:5]),
+            "top5_ask_depth": sum(level["quantity"] for level in ask_levels[:5]),
+            "book_imbalance": imbalance,
+            "active_order_count": sum(level["order_count"] for level in bid_levels + ask_levels),
+            "bid_level_count": len(bid_levels),
+            "ask_level_count": len(ask_levels),
+            "bid_levels": bid_levels,
+            "ask_levels": ask_levels,
+            "submitted_buy_quantity": self._tick_submitted_buy_qty,
+            "submitted_sell_quantity": self._tick_submitted_sell_qty,
+            "cancelled_buy_quantity": self._tick_cancelled_buy_qty,
+            "cancelled_sell_quantity": self._tick_cancelled_sell_qty,
+            "signed_order_flow": signed_order_flow,
+            "submitted_volume": submitted_volume,
+            "executed_volume": executed_volume,
+            "trade_count": len(new_trades),
+            "fill_rate": executed_volume / submitted_volume if submitted_volume > 0 else None,
+            "midpoint_return_bps": midpoint_return_bps,
+            "signed_price_impact_bps": signed_price_impact_bps,
+            "cumulative_traded_volume": self.order_book.cumulative_traded_volume,
+            "cumulative_turnover": self.order_book.cumulative_turnover,
+        }
+
+        os.makedirs(self.microstructure_output_dir, exist_ok=True)
+        output_path = os.path.join(
+            self.microstructure_output_dir,
+            f"order_book_microstructure_{self.instrument}.jsonl",
+        )
+        try:
+            with open(output_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(snapshot, default=str) + "\n")
+        except Exception as exc:
+            self.logger.error(f"Failed to export order-book microstructure: {exc}")
+
+        self._last_microstructure_trade_seq = self.order_book.trade_seq_counter
+        self._last_microstructure_midpoint = midpoint
+        self._tick_submitted_buy_qty = 0
+        self._tick_submitted_sell_qty = 0
+        self._tick_cancelled_buy_qty = 0
+        self._tick_cancelled_sell_qty = 0
+
+    @staticmethod
+    def _book_levels(book_side: Dict[float, Any], *, reverse: bool) -> List[Dict[str, Any]]:
+        levels: List[Dict[str, Any]] = []
+        for price in sorted(book_side.keys(), reverse=reverse):
+            orders = [
+                order for order in book_side[price]
+                if order.status in {OrderStatus.ACTIVE, OrderStatus.PARTIALLY_FILLED}
+            ]
+            if not orders:
+                continue
+            levels.append(
+                {
+                    "price": float(price),
+                    "quantity": sum(int(order.quantity) for order in orders),
+                    "order_count": len(orders),
+                    "agent_count": len({order.agent_id for order in orders}),
+                }
+            )
+        return levels
 
     async def _update_indicators_with_recent_trades(self):
         """

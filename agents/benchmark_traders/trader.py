@@ -350,7 +350,9 @@ class TraderAgent(Agent, ABC):
         if msg_type == MessageType.MARKET_DATA_SNAPSHOT_RESPONSE:
             asyncio.create_task(self._handle_market_data_snapshot(msg.get("payload", {})))
         elif msg_type == MessageType.TRADE_EXECUTION:
-            await self._handle_trade_execution(msg.get("payload", {}))
+            payload = msg.get("payload", {})
+            await self._handle_trade_execution(payload)
+            await self._ack_settlement(payload)
         elif msg_type == MessageType.ORDER_CONFIRMATION:
             await self._handle_order_confirmation(msg.get("payload", {}))
         elif msg_type == MessageType.ORDER_CANCELLATION_CONFIRMATION:
@@ -360,7 +362,9 @@ class TraderAgent(Agent, ABC):
         elif msg_type == MessageType.UNSUBSCRIPTION_CONFIRMATION:
             asyncio.create_task(self._handle_unsubscription_confirmation(msg.get("payload", {})))
         elif msg_type == MessageType.PORTFOLIO_UPDATE:
-            asyncio.create_task(self._handle_portfolio_update(msg.get("payload", {})))
+            asyncio.create_task(
+                self._handle_portfolio_update_and_ack(msg.get("payload", {}))
+            )
         elif msg_type == MessageType.NEWS_SNAPSHOT_RESPONSE:
             asyncio.create_task(self._handle_news_snapshot_response(msg.get("payload", {})))
         elif msg_type == MessageType.FUNDAMENTALS_RESPONSE:
@@ -430,6 +434,26 @@ class TraderAgent(Agent, ABC):
             if clean_price > 0:
                 self.prices[instrument] = clean_price
         self._mark_to_market()
+
+    async def _handle_portfolio_update_and_ack(self, payload: Dict[str, Any]) -> None:
+        await self._handle_portfolio_update(payload)
+        await self._ack_settlement(payload)
+
+    async def _ack_settlement(self, payload: Dict[str, Any]) -> None:
+        tick_id = payload.get("settlement_tick_id")
+        settlement_id = payload.get("settlement_id")
+        if tick_id is None or not settlement_id:
+            return
+        await self.publish_time(
+            msg_type=MessageType.BARRIER_RESPONSE,
+            payload={
+                "tick_id": tick_id,
+                "agent_id": self.agent_id,
+                "phase": "settlement",
+                "settlement_id": settlement_id,
+            },
+            routing_key="simulation_clock",
+        )
 
     def _mark_to_market(self):
         """

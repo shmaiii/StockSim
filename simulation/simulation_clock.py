@@ -114,6 +114,7 @@ class SimulationClock:
         # Internal state management
         self.barrier_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.trader_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._deferred_barrier_responses: list[dict[str, Any]] = []
         self._tick_count: int = 0
         self._should_stop: bool = False
 
@@ -270,7 +271,50 @@ class SimulationClock:
         except AMQPChannelError as e:
             self.logger.error(f"Failed to broadcast TIME_TICK: {e}")
 
-    async def _wait_for_barrier_responses(self, tick_id: int, expected_count: int, agent_type: str):
+    async def _next_barrier_response(
+        self,
+        tick_id: int,
+        phase: str,
+    ) -> dict[str, Any]:
+        deferred = getattr(self, "_deferred_barrier_responses", None)
+        if deferred is None:
+            deferred = []
+            self._deferred_barrier_responses = deferred
+
+        for index, response in enumerate(deferred):
+            if (
+                response.get("tick_id") == tick_id
+                and str(response.get("phase") or "exchange") == phase
+            ):
+                return deferred.pop(index)
+
+        while True:
+            response = await asyncio.wait_for(
+                self.barrier_response_queue.get(),
+                timeout=self.barrier_timeout_seconds,
+            )
+            response_tick_id = response.get("tick_id")
+            response_phase = str(response.get("phase") or "exchange")
+            if response_tick_id == tick_id and response_phase == phase:
+                return response
+
+            if isinstance(response_tick_id, int) and response_tick_id < tick_id:
+                self.logger.warning(
+                    "Discarding stale %s barrier response for tick %s while waiting for tick %s.",
+                    response_phase,
+                    response_tick_id,
+                    tick_id,
+                )
+                continue
+
+            deferred.append(response)
+
+    async def _wait_for_barrier_responses(
+        self,
+        tick_id: int,
+        expected_count: int,
+        agent_type: str,
+    ) -> list[dict[str, Any]]:
         """
         Wait for barrier synchronization responses from agents.
 
@@ -283,26 +327,62 @@ class SimulationClock:
             agent_type (str): Type of agents for logging purposes
         """
         received_agents: set[str] = set()
+        responses: list[dict[str, Any]] = []
 
         while len(received_agents) < expected_count:
-            response = await asyncio.wait_for(
-                self.barrier_response_queue.get(),
-                timeout=self.barrier_timeout_seconds,
-            )
-            response_tick_id = response.get("tick_id")
+            response = await self._next_barrier_response(tick_id, agent_type)
             agent_id = str(response.get("agent_id") or f"legacy-{len(received_agents)}")
 
-            if response_tick_id == tick_id and agent_id not in received_agents:
+            if agent_id not in received_agents:
                 received_agents.add(agent_id)
+                responses.append(response)
                 self.logger.info(
                     f"Barrier sync: {len(received_agents)}/{expected_count} {agent_type} "
                     f"agents responded for tick {tick_id}"
                 )
             else:
                 self.logger.warning(
-                    f"Received unexpected tick ID {response_tick_id} "
-                    f"while waiting for {tick_id}. Ignoring."
+                    f"Received duplicate {agent_type} barrier response from {agent_id} "
+                    f"for tick {tick_id}. Ignoring."
                 )
+        return responses
+
+    async def _wait_for_settlement_responses(
+        self,
+        tick_id: int,
+        expected_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        received_ids: set[str] = set()
+        responses: list[dict[str, Any]] = []
+
+        while received_ids != expected_ids:
+            response = await self._next_barrier_response(tick_id, "settlement")
+            settlement_id = str(response.get("settlement_id") or "")
+            if settlement_id not in expected_ids:
+                self.logger.warning(
+                    "Received unknown settlement response %s for tick %s. Ignoring.",
+                    settlement_id,
+                    tick_id,
+                )
+                continue
+            if settlement_id in received_ids:
+                self.logger.warning(
+                    "Received duplicate settlement response %s for tick %s. Ignoring.",
+                    settlement_id,
+                    tick_id,
+                )
+                continue
+
+            received_ids.add(settlement_id)
+            responses.append(response)
+            self.logger.info(
+                "Settlement sync: %s/%s receipts processed for tick %s",
+                len(received_ids),
+                len(expected_ids),
+                tick_id,
+            )
+
+        return responses
 
     async def _wait_for_decision_responses(
         self,
@@ -389,9 +469,17 @@ class SimulationClock:
 
                 # Phase 1: Exchange agents process the time tick
                 await self.broadcast_time_tick(tick_id, is_exchange=True)
-                await self._wait_for_barrier_responses(
+                exchange_responses = await self._wait_for_barrier_responses(
                     tick_id, self.expected_exchange_agent_count, "exchange"
                 )
+
+                settlement_ids = {
+                    str(settlement_id)
+                    for response in exchange_responses
+                    for settlement_id in response.get("settlement_receipts", [])
+                    if settlement_id
+                }
+                await self._wait_for_settlement_responses(tick_id, settlement_ids)
 
                 # Phase 2: shock agents publish all events for this tick.
                 await self.broadcast_time_tick(tick_id, phase="shock")

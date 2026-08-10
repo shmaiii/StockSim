@@ -815,13 +815,14 @@ class ExchangeAgent(Agent):
 
         await self.send_message(sender, MessageType.FUNDAMENTALS_RESPONSE, response)
 
-    async def _dispatch_new_trades(self):
+    async def _dispatch_new_trades(self, tick_id: int | None = None) -> list[str]:
         """
         Dispatch trade execution notifications to participating agents.
         
         Implements incremental trade dispatch to avoid duplicate notifications
         while ensuring all agents receive real-time trade confirmations.
         """
+        settlement_receipts: list[str] = []
         trades = self.order_book.trade_history
         if self.last_dispatched_trade_key is None:
             start_index = 0
@@ -849,6 +850,10 @@ class ExchangeAgent(Agent):
             buy_order_id = trade.get("buy_order_id")
             buy_order = self.order_book.orders_by_id.get(buy_order_id) if buy_order_id else None
             
+            buy_settlement_id = (
+                f"trade:{self.agent_id}:{tick_id}:{trade['seq']}:"
+                f"{buy_agent}:{buy_order_id}:buyer"
+            )
             buy_payload = {
                 **trade_msg, 
                 "role": Role.BUYER.value, 
@@ -858,15 +863,22 @@ class ExchangeAgent(Agent):
                 "explanation": buy_order.explanation if buy_order else trade.get("buy_explanation"),
                 "is_short": buy_order.is_short if buy_order else trade.get("buy_is_short", False),
                 "is_short_cover": buy_order.is_short_cover if buy_order else trade.get("buy_is_short_cover", False),
+                "settlement_tick_id": tick_id,
+                "settlement_id": buy_settlement_id,
             }
             
             await self.send_message(buy_agent, MessageType.TRADE_EXECUTION, buy_payload)
+            settlement_receipts.append(buy_settlement_id)
 
             # Notify seller with extended order information
             sell_agent = trade["sell_agent"]
             sell_order_id = trade.get("sell_order_id")
             sell_order = self.order_book.orders_by_id.get(sell_order_id) if sell_order_id else None
             
+            sell_settlement_id = (
+                f"trade:{self.agent_id}:{tick_id}:{trade['seq']}:"
+                f"{sell_agent}:{sell_order_id}:seller"
+            )
             sell_payload = {
                 **trade_msg, 
                 "role": Role.SELLER.value, 
@@ -876,9 +888,12 @@ class ExchangeAgent(Agent):
                 "explanation": sell_order.explanation if sell_order else trade.get("sell_explanation"),
                 "is_short": sell_order.is_short if sell_order else trade.get("sell_is_short", False),
                 "is_short_cover": sell_order.is_short_cover if sell_order else trade.get("sell_is_short_cover", False),
+                "settlement_tick_id": tick_id,
+                "settlement_id": sell_settlement_id,
             }
             
             await self.send_message(sell_agent, MessageType.TRADE_EXECUTION, sell_payload)
+            settlement_receipts.append(sell_settlement_id)
             
             # Handle OCO cancellations for filled orders
             for order_id, order in [(buy_order_id, buy_order), (sell_order_id, sell_order)]:
@@ -891,6 +906,7 @@ class ExchangeAgent(Agent):
         if new_trades:
             last_trade = new_trades[-1]
             self.last_dispatched_trade_key = (last_trade["timestamp"], last_trade["seq"])
+        return settlement_receipts
 
     async def _cancel_oco_siblings(self, filled_order: Order):
         """
@@ -942,8 +958,9 @@ class ExchangeAgent(Agent):
         tick_id = payload.get("tick_id")
 
         try:
-            await self._dispatch_new_trades()
+            settlement_receipts = await self._dispatch_new_trades(tick_id)
         except Exception as e:
+            settlement_receipts = []
             self.logger.error(f"ExchangeAgent {self.agent_id} encountered an error during dispatch: {e}")
 
         # Update indicators with latest trade data
@@ -962,12 +979,19 @@ class ExchangeAgent(Agent):
             )
 
             for agent_id in self.subscribed_agents:
+                settlement_id = (
+                    f"portfolio:{self.agent_id}:{tick_id}:{agent_id}:"
+                    f"{self.instrument}"
+                )
                 await self.send_message(agent_id, MessageType.PORTFOLIO_UPDATE,
                                       {
                                           "instrument": self.instrument,
                                           "close_price": latest_close_price,
                                           "data_timestamp": latest_trade_time_str,
+                                          "settlement_tick_id": tick_id,
+                                          "settlement_id": settlement_id,
                                       })
+                settlement_receipts.append(settlement_id)
 
         # Signal completion to simulation clock
         await self.publish_time(
@@ -976,6 +1000,7 @@ class ExchangeAgent(Agent):
                 "tick_id": tick_id,
                 "agent_id": self.agent_id,
                 "phase": "exchange",
+                "settlement_receipts": settlement_receipts,
             },
             routing_key="simulation_clock"
         )

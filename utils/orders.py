@@ -513,6 +513,17 @@ class OrderBook:
             # Match against all orders at this price level
             while market_order.quantity > 0 and orders_at_best:
                 resting_order = orders_at_best[0]
+                if market_order.agent_id == resting_order.agent_id:
+                    # Prevent an aggressive order from consuming the agent's
+                    # own resting liquidity. Cancel the passive quote and
+                    # continue searching for an external counterparty.
+                    self.logger.warning(
+                        "Self-trade prevention canceled resting order %s for agent %s",
+                        resting_order.order_id,
+                        resting_order.agent_id,
+                    )
+                    self.cancel_order(resting_order.order_id)
+                    continue
                 traded_qty = min(market_order.quantity, resting_order.quantity)
 
                 # Fill both orders
@@ -554,9 +565,9 @@ class OrderBook:
                     self.logger.info(f"Order {resting_order.order_id} fully filled and removed")
 
             # Clean up empty price level
-            if not orders_at_best:
+            if not orders_at_best and best_price in book_side:
                 del book_side[best_price]
-                heapq.heappop(heap)
+                self._remove_price_level(opposite_side)
                 self.logger.debug(f"Removed empty price level: {best_price}")
 
         # Log any unfilled market order quantity
@@ -592,6 +603,23 @@ class OrderBook:
                 while bid_orders and ask_orders and best_bid >= best_ask:
                     bid_order = bid_orders[0]
                     ask_order = ask_orders[0]
+                    if bid_order.agent_id == ask_order.agent_id:
+                        # A newly submitted quote can cross an older quote
+                        # before its asynchronous cancel reaches the exchange.
+                        # Cancel the aggressing side instead of recording a
+                        # self-trade that would distort price and volume data.
+                        self_trade_order = (
+                            bid_order
+                            if aggressor_side == Side.BUY
+                            else ask_order
+                        )
+                        self.logger.warning(
+                            "Self-trade prevention canceled aggressing order %s for agent %s",
+                            self_trade_order.order_id,
+                            self_trade_order.agent_id,
+                        )
+                        self.cancel_order(self_trade_order.order_id)
+                        break
                     traded_qty = min(bid_order.quantity, ask_order.quantity)
 
                     # Price determination: aggressor gets worse price
@@ -631,13 +659,13 @@ class OrderBook:
                         self.logger.info(f"Ask order {ask_order.order_id} fully filled")
 
                 # Clean up empty price levels
-                if not bid_orders:
+                if not bid_orders and best_bid in self.bids:
                     del self.bids[best_bid]
-                    heapq.heappop(self.bid_levels)
+                    self._remove_price_level(Side.BUY)
                     self.logger.debug(f"Removed empty bid price level: {best_bid}")
-                if not ask_orders:
+                if not ask_orders and best_ask in self.asks:
                     del self.asks[best_ask]
-                    heapq.heappop(self.ask_levels)
+                    self._remove_price_level(Side.SELL)
                     self.logger.debug(f"Removed empty ask price level: {best_ask}")
             else:
                 # No more crosses possible
